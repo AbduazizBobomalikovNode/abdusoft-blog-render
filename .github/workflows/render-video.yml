@@ -1,0 +1,102 @@
+# TEMPLATE for the SEPARATE render repository (suggested name: abdusoft-blog-render). It is NOT a workflow of the blog repository: copy it to
+# `.github/workflows/render-video.yml` of the render repository (see README.md next to this file and docs/video.md in the blog repository).
+#
+# Renders ONE video job for the blog API on a GitHub-hosted runner (the production server only keeps the queue, storage and quotas).
+# Started ONLY by the API through `workflow_dispatch` with the job id, using a token that is scoped to THIS (render) repository only.
+#
+#   Environment `video-render` (Settings > Environments of the render repository), deployment branches: main only
+#     secret   VIDEO_RUNNER_SECRET   same value as VIDEO_RUNNER_SECRET in the API environment (>= 32 random bytes)
+#     variable VIDEO_API_ORIGIN      https origin of the API, e.g. https://api.example.com (no trailing slash)
+#   The blog source repository is fixed below (SOURCE_REPO). The code on that repository's `main` runs with the secret, so it is
+#   deliberately NOT a repository variable: changing it requires a commit on `main` of the render repository.
+#
+# The repository is public, so its logs are public: the runner script prints stage names, timings and sizes only, and
+# nothing is uploaded as an artifact. The storyboard, the job token and the API's answers are never printed.
+# The third-party actions are pinned by full commit SHA (this workflow handles a secret); the version is in the comment.
+name: Render video
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: "Video job id (UUID) from the blog API"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+# One group PER JOB: a shared group keeps only one running and ONE pending run and cancels older pending runs, which would drop queued
+# jobs. The API is the only limiter (VIDEO_MAX_RUNNING).
+concurrency:
+  group: render-video-${{ inputs.job_id }}
+  cancel-in-progress: false
+
+env:
+  # The blog source this workflow renders with (checked out explicitly: the render repository only holds this workflow).
+  SOURCE_REPO: AbduazizBobomalikovNode/abdusoft-blog
+
+jobs:
+  render:
+    name: Render
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: video-render
+    env:
+      # Inputs reach scripts ONLY through the environment, never interpolated into `run:` text.
+      JOB_ID: ${{ inputs.job_id }}
+    steps:
+      - name: Validate the job id
+        run: |
+          if ! [[ "$JOB_ID" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]; then
+            echo "The job id is not a valid UUID."
+            exit 1
+          fi
+
+      # Everything below works from this checkout of the blog source (repository root = the workspace).
+      - name: Check out the blog source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: main
+          persist-credentials: false
+
+      # pnpm versiyasi root package.json'dagi "packageManager" maydonidan olinadi.
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4.4.0
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+          cache: pnpm
+
+      # Only what the render engine needs (not the API, the web app or their dependencies).
+      - name: Install dependencies (@blog/motion only)
+        run: pnpm install --frozen-lockfile --filter @blog/motion
+
+      - name: Read the Remotion version
+        id: remotion
+        run: echo "version=$(node -p "require('./packages/motion/package.json').dependencies.remotion")" >> "$GITHUB_OUTPUT"
+
+      - name: Cache the headless browser
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: packages/motion/node_modules/.remotion
+          key: chrome-headless-shell-${{ runner.os }}-remotion-${{ steps.remotion.outputs.version }}
+
+      - name: Cache the Remotion bundle
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/blog-motion-cache
+          key: motion-bundle-${{ runner.os }}-${{ steps.remotion.outputs.version }}-${{ hashFiles('packages/motion/src/**', 'packages/motion/assets/**', 'packages/motion/package.json') }}
+
+      # Downloads Chrome Headless Shell only when the cache did not have it (idempotent).
+      - name: Ensure the headless browser
+        working-directory: packages/motion
+        run: node --disable-warning=ExperimentalWarning src/cli.ts browser install
+
+      - name: Render and upload
+        env:
+          VIDEO_RUNNER_SECRET: ${{ secrets.VIDEO_RUNNER_SECRET }}
+          VIDEO_API_ORIGIN: ${{ vars.VIDEO_API_ORIGIN }}
+          BLOG_MOTION_CACHE_DIR: ${{ runner.temp }}/blog-motion-cache
+        run: node --disable-warning=ExperimentalWarning packages/motion/src/runner/github-main.ts
